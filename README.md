@@ -1,52 +1,83 @@
-#spark-metrics
+# spark-metrics
 
-A library to expose more of [Apache Spark](http://spark.apache.org/)'s metrics system. This library allows you to use APIs like the [Dropwizard/Codahale Metrics](http://metrics.dropwizard.io/3.1.0/) library on Spark applications to publish metrics that are aggregated across all executors.
+A Scala library that exposes a simple custom metrics API for [Apache Spark](https://spark.apache.org/) applications.
 
-## Dependencies
+`spark-metrics` lets application code use APIs similar to [Dropwizard/Codahale Metrics](https://metrics.dropwizard.io/) while publishing metrics through Spark's built-in metrics system. Metric updates can be emitted from the driver or executors, aggregated on the driver, and exposed through Spark metrics sinks such as the metrics JSON endpoint, JMX, Graphite, or other configured Spark sinks.
 
-### Spark 2.x
-`spark-metrics` by default will be targeting the Spark 2.x line of releases. To use this library for a Spark 2.x application, add the following dependency:
+## Supported Runtime
+
+This branch targets the Spark 4.x runtime line.
+
+| Component | Version |
+|---|---:|
+| Spark | `4.1.2` |
+| Scala | `2.13.17` |
+| Scala binary suffix | `_2.13` |
+| Java target/runtime | `17` |
+| Dropwizard Metrics | `4.2.37` |
+| Netty, via Spark | `4.2.7.Final` |
+| Jetty, via Spark | `11.0.26` |
+
+Dependency versions are managed in `pom.xml` through `dependencyManagement`, with Spark `4.1.2`'s parent POM imported as the compatibility anchor. This keeps transitive Spark libraries aligned with the versions Spark itself was built and tested with.
+
+## Build
+
+Use the repo-local Maven settings file so local builds do not depend on `~/.m2/settings.xml` mirrors or profiles:
+
+```zsh
+mvn clean install -s mvn_settings.xml -DskipTests
+```
+
+Run the full test suite with:
+
+```zsh
+mvn clean test -s mvn_settings.xml -DskipTests=false
+```
+
+The project uses standard Maven `dependencyManagement` in `pom.xml`; the inherited HubSpot `dependency-management-maven-plugin` analyzer is skipped because the Spark parent POM import is the compatibility source of truth.
+
+The active build keeps the plugins needed for Scala compilation, ScalaTest execution, Scalastyle, packaging, sources, and Scaladoc. Legacy BasePOM quality gates that are not useful for this Scala/Spark 4.x build are skipped: PMD, FindBugs, duplicate-finder, dependency-versions-check, and the HubSpot dependency-management analyzer.
+
+## Maven Dependency
+
+After this artifact is published, Spark `4.1.2` applications can depend on:
 
 ```xml
 <dependency>
     <groupId>com.groupon.dse</groupId>
     <artifactId>spark-metrics</artifactId>
-    <version>2.0.0</version>
+    <version>4.1.2</version>
 </dependency>
 ```
 
-Note that `spark-metrics` targets Scala 2.11 by default, as that is the default Scala version supported by Spark 2.x. To support Scala 2.10 on the Spark 2.x releases, this library will need to be recompiled with the Spark dependencies that target Scala 2.10.
-
-### Spark 1.x
-To use this library with the Spark 1.x line of releases, add a dependency to `spark-metrics_spark-1.x` instead:
-
-```xml
-<dependency>
-    <groupId>com.groupon.dse</groupId>
-    <artifactId>spark-metrics_spark-1.x</artifactId>
-    <version>2.0.0</version>
-</dependency>
-```
-
-The default Spark version targeted for `spark-metrics_spark-1.x` is Spark 1.6.3, but it is compatible with 1.5 and 1.4 as well. Note that `spark-metrics_spark-1.x` targets Scala 2.10 by default, as that is the default Scala version supported by Spark 1.x. To support Scala 2.11 on the Spark 1.x releases, this library will need to be recompiled with the Spark dependencies that target Scala 2.11.
-
-Updates to `spark-metrics` will be backported to `spark-metrics_spark-1.x` whenever possible, but support for `spark-metrics_spark-1.x` will be discontinued at some point in the future.
+Spark dependencies in this project are marked `provided`; the running Spark distribution supplies Spark itself and its runtime dependency set.
 
 ## Usage
-Include this import in your main Spark application file:
+
+Import the entry point in your Spark application:
+
 ```scala
 import org.apache.spark.groupon.metrics.UserMetricsSystem
 ```
 
-In the Spark driver, add the following call to `UserMetricsSystem.initialize()` right after the application's `SparkContext` is instantiated:
+Initialize the metrics receiver on the driver after creating the `SparkContext` and before creating metric instances:
+
 ```scala
-val sparkContext = new SparkContext()
+import org.apache.spark.{SparkConf, SparkContext}
+import org.apache.spark.groupon.metrics.UserMetricsSystem
+
+val conf = new SparkConf().setAppName("my-spark-app")
+val sparkContext = new SparkContext(conf)
+
 UserMetricsSystem.initialize(sparkContext, "MyMetricNamespace")
 ```
 
-(Technically, it need not necessarily be *right* after the `SparkContext` is created, so long as `initialize` is called before `SparkMetric` instances are created. But invoking it here will help prevent issues related to initialization from occuring, so it is highly recommended.)
+The namespace is used in the Spark metric source name. If omitted, the default namespace is `UserMetrics`.
 
-After this, you can create `SparkMetric` instances that report to Spark's metrics servlet anywhere in your application. **These instances must be declared `lazy` for this library to work properly.**
+### Create Metrics
+
+Declare metrics as `lazy val`, especially when they are referenced from Spark closures. This delays metric creation until the Spark driver-side receiver has been initialized and helps avoid serialization/initialization issues in executor code.
+
 ```scala
 lazy val counter: SparkCounter = UserMetricsSystem.counter("MyCounter")
 
@@ -59,15 +90,141 @@ lazy val meter: SparkMeter = UserMetricsSystem.meter("MyMeter")
 lazy val timer: SparkTimer = UserMetricsSystem.timer("MyTimer")
 ```
 
-The `metricName` parameter is the only identifier for metrics, so different metric types cannot have the same name (e.g. a `Counter` and `Histogram` both with the same `metricName`).
+Metric names uniquely identify metrics. Do not reuse the same name for different metric types; for example, do not create both a `SparkCounter` and a `SparkHistogram` named `records`.
 
-The APIs for these are kept as close as possible to Dropwizard's APIs, but they don't actually extend a common interface at the language level. The only significant difference is in the `SparkGauge` class. Whereas Dropwizard's `Gauge` class is instantiated basically by passing in a function that knows how to obtain the value for the `Gauge`, this version simply has a `set()` method to set its value.
+### Counter
 
+Use a counter to increment or decrement event counts.
+
+```scala
+lazy val invalidRecords = UserMetricsSystem.counter("records.invalid")
+
+rdd.foreach { record =>
+  if (!isValid(record)) {
+    invalidRecords.inc()
+  }
+}
+```
+
+### Gauge
+
+Use a gauge to publish the most recently observed value.
+
+```scala
+lazy val latestBatchSize = UserMetricsSystem.gauge("batch.latestSize")
+
+stream.foreachRDD { rdd =>
+  latestBatchSize.set(rdd.count())
+}
+```
+
+### Histogram
+
+Use a histogram to track a value distribution.
+
+```scala
+lazy val payloadBytes = UserMetricsSystem.histogram("payload.bytes")
+
+rdd.foreach { record =>
+  payloadBytes.update(record.payload.length)
+}
+```
+
+### Meter
+
+Use a meter to track event rates.
+
+```scala
+lazy val processedRecords = UserMetricsSystem.meter("records.processed")
+
+rdd.foreach { record =>
+  process(record)
+  processedRecords.mark()
+}
+```
+
+### Timer
+
+Use a timer to measure elapsed durations.
+
+```scala
+lazy val transformTimer = UserMetricsSystem.timer("transform.duration")
+
+val result = transformTimer.time {
+  expensiveTransform(input)
+}
+```
+
+You can also use an explicit timing context:
+
+```scala
+val context = transformTimer.time()
+try {
+  expensiveTransform(input)
+} finally {
+  context.stop()
+}
+```
+
+Or record a known duration:
+
+```scala
+import java.util.concurrent.TimeUnit
+
+transformTimer.update(250, TimeUnit.MILLISECONDS)
+```
+
+## Example Spark Application
+
+```scala
+import org.apache.spark.{SparkConf, SparkContext}
+import org.apache.spark.groupon.metrics.UserMetricsSystem
+
+object MetricsExample {
+  def main(args: Array[String]): Unit = {
+    val conf = new SparkConf().setAppName("metrics-example")
+    val sc = new SparkContext(conf)
+
+    UserMetricsSystem.initialize(sc, "ExampleMetrics")
+
+    try {
+      sc.parallelize(1 to 100000).foreachPartition { partition =>
+        lazy val processed = UserMetricsSystem.counter("records.processed")
+        lazy val evenNumbers = UserMetricsSystem.counter("records.even")
+        lazy val processingTimer = UserMetricsSystem.timer("records.processingTime")
+
+        partition.foreach { value =>
+          processingTimer.time {
+            processed.inc()
+            if (value % 2 == 0) {
+              evenNumbers.inc()
+            }
+          }
+        }
+      }
+    } finally {
+      sc.stop()
+    }
+  }
+}
+```
 
 ## Viewing and Publishing Metrics
-This library is integrated with Spark's built-in metrics servlet. This means that metrics collected using this library are visible at the `/metrics/json/` endpoint. Here, any of the metrics from this library will be published with the key `<appName>.<metricNamespace>.<metricName>`.
+
+This library integrates with Spark's metrics system. In a local/default Spark UI setup, metrics are commonly visible at Spark's metrics JSON endpoint:
+
+```text
+http://<driver-host>:4040/metrics/json/
+```
+
+Metrics from this library are published using a key like:
+
+```text
+<appName>.<metricNamespace>.<metricName>
+```
 
 These metric JSONs look something like this:
+
 ```json
 application_1454970304040_0030.driver.MyAppName.MyMetricNamespace.MyTimer: {
     count: 4748,
@@ -90,10 +247,11 @@ application_1454970304040_0030.driver.MyAppName.MyMetricNamespace.MyTimer: {
 }
 ```
 
-Other methods of publishing these metrics are also possible by configuring Spark. Any of the sinks listed [here](http://spark.apache.org/docs/latest/monitoring.html#metrics) will also report the metrics collected by this library as long as the `driver` instance is enabled. See [this page](https://github.com/apache/spark/blob/master/conf/metrics.properties.template) for a sample metrics configuration.
+Other methods of publishing these metrics are available by configuring Spark metrics sinks. See Spark's [monitoring and instrumentation documentation](https://spark.apache.org/docs/latest/monitoring.html#metrics) and the Spark [`metrics.properties.template`](https://github.com/apache/spark/blob/master/conf/metrics.properties.template).
 
 
 ## How It Works
+
 This library is implemented using a combination of Spark's internal RPC APIs and the Dropwizard APIs. The Dropwizard APIs are used on the driver to aggregate metrics that get collected across different executors and the driver. Spark itself uses the Dropwizard library for some of its own metrics, so this library integrates with Spark's existing metrics system to report user metrics alongside Spark's built-in metrics.
 
 When a `SparkMetric` instance is created in an executor or the driver, it sets up a connection to the [`MetricsReceiver`](src/main/scala/org/apache/spark/groupon/metrics/MetricsReceiver.scala) on the driver, which gets set up by the call to `UserMetricsSystem.initialize`. Whenever a metric is collected (e.g. calling `meter.mark()`, `gauge.set(x)`, etc.), that value is sent to the `MetricsReceiver`, which uses those values to update its corresponding stateful Dropwizard `Metric` instance. A `SparkMetric` instance is stateless, in that there are no actual values stored there - its only functionality is to send values to the `MetricsReceiver`. A metric is uniquely identified by its name, so, for example, all values sent by instances of a `SparkHistogram` named `MyHistogram` will get aggregated on the `MetricsReceiver` in a single instance of a Dropwizard `Histogram` that corresponds to `MyHistogram`.
@@ -103,8 +261,16 @@ Metrics are sent to the `MetricsReceiver` using a [`MetricMessage`](src/main/sca
 UserMetricsSystem.meter(s"exceptionRate.${exception.getClass.getSimpleName}")
 ```
 
+## Additional Documentation
+
+| Document | Purpose |
+|---|---|
+| [`PURPOSE.md`](PURPOSE.md) | API purpose, architecture, and additional examples. |
+| [`SPARK_4_1_2_SCALA_2_13_UPGRADE.md`](SPARK_4_1_2_SCALA_2_13_UPGRADE.md) | Upgrade plan, version rationale, dependency-management notes, and validation history. |
+| [`AGENTS.md`](AGENTS.md) | Concise guidance for future automated/code-agent work in this repository. |
 
 ## Troubleshooting
+
 * A `NotInitializedException` is thrown:
 
   The most likely reason is that `UserMetricsSystem.initialize` was not called on the driver before a `SparkMetric` instance was created. A `SparkMetric` instance needs to connect to the `MetricsReceiver` when instantiated, so if `initialize` was not invoked, there is no `MetricsReceiver` to connect to. Another likely reason is that the `SparkMetric` instance was not declared `lazy`. This is important because, even if `initialize` was called on the driver, there's no guarantee that the `SparkMetric` instance will be instantiated on a remote JVM after the `MetricsReceiver` is set up. The only way to have this guarantee is to delay instantiating the `SparkMetric` until it is actually used by the application, which means that these need to be `lazy`. This isn't the most user-friendly API, so future work will aim to not require these `lazy` declarations.

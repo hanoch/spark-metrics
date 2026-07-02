@@ -33,6 +33,7 @@
 package org.apache.spark.groupon.metrics
 
 import java.io.Closeable
+import java.lang.management.ManagementFactory
 import java.util.concurrent.TimeUnit
 
 import com.codahale.metrics.{Clock, Reservoir, Metric}
@@ -214,7 +215,25 @@ class SparkTimer private[metrics] (
 
 object ClockClass {
   val UserTime = classOf[Clock.UserTimeClock]
-  val CpuTime = classOf[Clock.CpuTimeClock]
+  // Dropwizard Metrics 4.x removed Clock.CpuTimeClock, but spark-metrics exposes ClockClass.CpuTime as part of
+  // its public timer API. Point it at the local compatibility implementation below so existing callers can keep
+  // requesting CPU-time based timers after the Spark 4.1.2 / Metrics 4.2.x upgrade.
+  val CpuTime = classOf[CpuTimeClock]
+}
+
+// Compatibility replacement for the Clock.CpuTimeClock implementation that existed in older Dropwizard Metrics.
+// It preserves the previous CPU-time semantics where the JVM supports current-thread CPU timing, and falls back
+// to wall-clock nanoseconds so timers remain functional on JVMs/platforms without that MXBean capability.
+class CpuTimeClock extends Clock {
+  private val threadBean = ManagementFactory.getThreadMXBean
+
+  override def getTick: Long = {
+    if (threadBean.isCurrentThreadCpuTimeSupported) {
+      threadBean.getCurrentThreadCpuTime
+    } else {
+      System.nanoTime()
+    }
+  }
 }
 
 object ReservoirClass {

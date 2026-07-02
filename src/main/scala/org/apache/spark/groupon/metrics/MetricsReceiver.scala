@@ -40,7 +40,7 @@ import org.apache.spark.{SparkContext, SparkException}
 import org.apache.spark.rpc.RpcEndpoint
 
 import scala.collection.concurrent
-import scala.collection.JavaConverters.mapAsScalaConcurrentMapConverter
+import scala.jdk.CollectionConverters.ConcurrentMapHasAsScala
 
 /**
  * MetricsReceiver is an [[RpcEndpoint]] on the driver node that collects data points for metrics from all the executors
